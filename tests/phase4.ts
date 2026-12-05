@@ -27,7 +27,7 @@ async function runPhase4Tests() {
     runIndex(TEST_DIR);
 
     // Node.js >= 22 requires shell: true for .cmd files. 
-    // We strictly quote "${CLI_PATH}" so Windows handles the space in "Aarush Tambe".
+    // Quote the executable path so Windows handles directory names with spaces.
     const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
     const serverProcess = spawn(npx, ['tsx', `"${CLI_PATH}"`, 'mcp'], { 
         cwd: TEST_DIR,

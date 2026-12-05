@@ -44,11 +44,15 @@ export class TreeSitterSyntaxAdapter implements CodeIntelligenceProvider {
         }
 
         const source = fs.readFileSync(safeAbs, 'utf-8');
+        return this.analyzeSource(posixRel, source);
+    }
+
+    analyzeSource(posixRel: string, source: string): { symbols: SymbolRecord[]; imports: ImportEdge[] } {
         const parser = posixRel.endsWith('.tsx') || posixRel.endsWith('.jsx')
             ? this.tsxParser
             : this.tsParser;
 
-        const tree = parser.parse(source);
+        const tree = parser.parse(source, undefined, { bufferSize: Math.max(32768, source.length + 1) });
         const symbols: SymbolRecord[] = [];
         const imports: ImportEdge[] = [];
 

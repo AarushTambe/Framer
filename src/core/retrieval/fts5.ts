@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { captureSources } from '../../v2/runtime/source-manifest';
 import { Retriever, SearchResult } from './interface';
 import { getDb } from '../indexer/db';
 
@@ -20,11 +23,10 @@ export class FTS5Retriever implements Retriever {
     // Using 1000 as a technical safeguard against OOM on extremely broad queries,
     // not as a semantic retrieval limit. The Context Engine determines actual usage.
     search(query: string, limit: number = 1000): SearchResult[] {
-        const db = getDb(this.repoRoot, { readonly: true });
-        if (!db) return [];
-
         const safeQuery = this.sanitizeQuery(query);
         if (!safeQuery) return [];
+        const db = getDb(this.repoRoot, { readonly: true });
+        if (!db) return [];
 
         try {
             const stmt = db.prepare(`
@@ -35,13 +37,42 @@ export class FTS5Retriever implements Retriever {
                 LIMIT ?
             `);
             
-            const rows = stmt.all(safeQuery, limit) as SearchResult[];
-            db.close();
-            return rows;
+            return stmt.all(safeQuery, limit) as SearchResult[];
         } catch (e) {
-            if (db) db.close();
             console.error("Search error:", e);
             return [];
+        } finally {
+            db.close();
         }
     }
+}
+
+export function readPublicSource(repoRoot: string, relative: string): string {
+    const { files: [file] } = captureSources(repoRoot, [relative]);
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(file.contentBase64, 'base64'));
+}
+
+export function searchPublicCode(repoRoot: string, query: string) {
+    const dir = path.join(fs.realpathSync(repoRoot), '.framer');
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() || fs.realpathSync(dir) !== dir) return [];
+    for (const name of ['index.db', 'index.db-wal', 'index.db-shm', 'index.db-journal']) {
+        const info = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
+        if (info && (!info.isFile() || info.nlink !== 1)) return [];
+    }
+    const rows = new FTS5Retriever(repoRoot).search(query, 32);
+    const files = new Map<string, string[]>();
+    return rows.filter(row => {
+        if (row.path.includes('\\') || !Number.isSafeInteger(row.startLine) || !Number.isSafeInteger(row.endLine) ||
+            row.startLine < 1 || row.endLine < row.startLine) return false;
+        try {
+            if (!files.has(row.path)) files.set(row.path, readPublicSource(repoRoot, row.path).replace(/\r\n/g, '\n').split('\n'));
+            const lines = files.get(row.path)!;
+            if (row.endLine > lines.length) return false;
+            const exact = lines.slice(row.startLine - 1, row.endLine).join('\n');
+            const retained = row.content.replace(/\r\n/g, '\n');
+            return retained === exact || (row.endLine < lines.length && retained === exact + '\n');
+        } catch {
+            return false;
+        }
+    });
 }

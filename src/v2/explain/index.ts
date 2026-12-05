@@ -1,13 +1,21 @@
-﻿import fs from 'fs';
+﻿// src/v2/explain/index.ts
+import fs from 'fs';
+import path from 'path';
 import { ContextEngine, ContextPackage } from '../../core/context/engine';
 import { validateSafePath } from '../../core/repository/paths';
 import { FTS5Retriever } from '../../core/retrieval/fts5';
 import { Retriever, SearchResult } from '../../core/retrieval/interface';
+import {
+    inspectPersistentProjectState,
+    ProjectDecisionRecord,
+} from '../../core/state/index';
+import { ChatLedgerSnapshot, parseChatLedgerSnapshot } from '../../core/state/chatledger';
 import { RepositoryIntelligenceService } from '../intelligence/index';
 import {
     EntryPointRecord,
     ImportEdge,
     RelatedTestRecord,
+    SymbolKind,
     SymbolRecord,
     toPosixPath,
 } from '../providers/interface';
@@ -67,9 +75,173 @@ export interface TaskInterpretation {
     detectedAreas: string[];
 }
 
+export type ResolutionStatus =
+    | 'POPULATED'
+    | 'EMPTY_FOUND'
+    | 'NOT_APPLICABLE'
+    | 'UNDETERMINED';
+
+export interface FieldResolution<T> {
+    status: ResolutionStatus;
+    items: T[];
+    note?: string;
+}
+
+export type UnspecifiedDimension =
+    | 'desiredBehavior'
+    | 'explicitRequirements'
+    | 'explicitConstraints'
+    | 'explicitNonGoals'
+    | 'authoritativeAcceptanceCriteria';
+
+export interface AuthoritativeTaskInput {
+    desiredBehavior?: string;
+    explicitRequirements?: string[];
+    explicitConstraints?: string[];
+    explicitNonGoals?: string[];
+    authoritativeAcceptanceCriteria?: string[];
+}
+
+export interface ExistingCapabilityFact {
+    symbolId: string;
+    name: string;
+    kind: SymbolKind;
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    exported: boolean;
+}
+
+export interface DependencyContractFact {
+    filePath: string;
+    importedBy: string[];
+    importedSymbols: string[];
+    providedSymbols: SymbolRecord[];
+    contractExcerpts: LineRangeSnippet[];
+}
+
+export interface CallerTopologyFact {
+    filePath: string;
+    isArchitecturalEntryPoint: boolean;
+    entryPointKind?: EntryPointRecord['kind'];
+    importedTargetFiles: string[];
+    importedSymbols: string[];
+    enclosingCallerSymbols: string[];
+    callSiteExcerpts: LineRangeSnippet[];
+}
+
+export interface RelatedTestFact {
+    testFile: string;
+    relationship: 'direct_import' | 'transitive_import' | 'naming_convention';
+    importedTargetFiles: string[];
+    assertionExcerpts: LineRangeSnippet[];
+}
+
+export interface PrimaryModificationSurfaceEntry {
+    filePath: string;
+    confidenceRank: number;
+    evidence: EvidenceRecord[];
+    candidateSymbols: SymbolRecord[];
+    orientationExcerpts: LineRangeSnippet[];
+}
+
+export interface ArchitectureDiscrepancyRecord {
+    authoritativeRule: string;
+    authoritativeSource: '.framer/decisions.md' | 'authoritativeTask';
+    observedFact: string;
+    affectedFiles: string[];
+}
+
+export interface StructuralPeerEntry {
+    filePath: string;
+    rationale: string;
+    relevantSymbols: SymbolRecord[];
+    patternExcerpts: LineRangeSnippet[];
+}
+
+export interface InspectionLocationPointer {
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    symbolId?: string;
+    reason: string;
+}
+
 export interface ImplementationPacket {
+    // ------------------------------------------------------------------------
+    // A. AUTHORITATIVE_TASK (User/Architect requirements only)
+    // ------------------------------------------------------------------------
+    authoritativeTask: {
+        rawTask: string;
+        specificationCompleteness: 'TASK_ONLY' | 'ARCHITECT_SPECIFIED';
+        unspecifiedDimensions: UnspecifiedDimension[];
+        desiredBehavior?: string;
+        explicitRequirements?: string[];
+        explicitConstraints?: string[];
+        explicitNonGoals?: string[];
+        authoritativeAcceptanceCriteria: FieldResolution<string>;
+    };
+
+    // ------------------------------------------------------------------------
+    // B. PERSISTENT_PROJECT_STATE (Authoritative project decisions/state)
+    // ------------------------------------------------------------------------
+    persistentProjectState: {
+        availableStateFiles: FieldResolution<string>;
+        relevantDecisions: FieldResolution<ProjectDecisionRecord>;
+        relevantConstraints?: FieldResolution<string>;
+        relevantTaskState?: FieldResolution<string>;
+        chatLedger?: ChatLedgerSnapshot;
+    };
+
+    // ------------------------------------------------------------------------
+    // C. REPOSITORY_FACTS (Observed current codebase state)
+    // ------------------------------------------------------------------------
+    repositoryFacts: {
+        existingCapabilities: FieldResolution<ExistingCapabilityFact>;
+        dependencyContracts: FieldResolution<DependencyContractFact>;
+        callerAndEntryTopology: FieldResolution<CallerTopologyFact>;
+        structuralVerification: {
+            relatedTests: FieldResolution<RelatedTestFact>;
+            verificationCommands: FieldResolution<string>;
+        };
+    };
+
+    // ------------------------------------------------------------------------
+    // D. FRAMER_ANALYSIS (Non-authoritative guidance & conflict visibility)
+    // ------------------------------------------------------------------------
+    framerAnalysis: {
+        primaryModificationSurface: FieldResolution<PrimaryModificationSurfaceEntry>;
+        architectureDiscrepancies: FieldResolution<ArchitectureDiscrepancyRecord>;
+        taskClassification?: {
+            inferredCategory:
+                | 'BEHAVIOR_MODIFICATION'
+                | 'NEW_CAPABILITY_OR_COMMAND'
+                | 'CONTRACT_OR_INTERFACE_UPDATE'
+                | 'GENERAL_INVESTIGATION';
+            extractedTerms: string[];
+            matchedRepositoryAreas: string[];
+        };
+        structuralPeers?: FieldResolution<StructuralPeerEntry>;
+        recommendedInspectionOrder?: FieldResolution<InspectionLocationPointer>;
+    };
+
+    // ------------------------------------------------------------------------
+    // E. DIAGNOSTIC_TELEMETRY (Optional Framer internals)
+    // ------------------------------------------------------------------------
+    diagnosticTelemetry?: {
+        budgetInfo?: ContextPackage['budgetInfo'];
+        rankedFiles?: FileSurfaceEntry[];
+        rawInterpretation?: TaskInterpretation;
+    };
+
+    // ------------------------------------------------------------------------
+    // Deprecated Backward-Compatible V2 Phase 3/4 Projections (Non-Canonical)
+    // ------------------------------------------------------------------------
+    /** @deprecated Use authoritativeTask.rawTask */
     task: string;
+    /** @deprecated Use persistentProjectState */
     projectState: string;
+    /** @deprecated Use framerAnalysis and repositoryFacts */
     targetSurface: {
         primaryTargets: {
             filePath: string;
@@ -101,7 +273,13 @@ export interface ImplementationPacket {
             assertionRanges: LineRangeSnippet[];
         }[];
     };
+    /**
+     * @deprecated Always empty (`[]`). Authoritative architectural rules live in
+     * `persistentProjectState.relevantDecisions` (.framer/decisions.md); observed code
+     * facts live in `repositoryFacts`; conflicts live in `framerAnalysis.architectureDiscrepancies`.
+     */
     architecturalInvariants: string[];
+    /** @deprecated Use diagnosticTelemetry.budgetInfo */
     budgetInfo: ContextPackage['budgetInfo'];
 }
 
@@ -126,8 +304,15 @@ const STOP_WORDS = new Set([
     'can', 'into', 'when', 'where', 'which', 'what', 'how', 'all', 'need',
     'needed', 'called', 'using', 'used', 'use', 'file', 'files', 'code',
     'section', 'sections', 'relevant', 'analyzes', 'identifies', 'identify',
-    'analyze', 'framer'
+    'analyze', 'explain', 'describe', 'overview', 'work', 'works',
+    'framer', 'src', 'ts', 'tsx', 'js', 'jsx', 'v1', 'v2'
 ]);
+
+/**
+ * Only callable symbol kinds in Framer's existing SymbolKind union may be
+ * selected as enclosing caller scopes (excludes variable, class, interface, type, enum).
+ */
+const CALLABLE_SYMBOL_KINDS = new Set<SymbolKind>(['function', 'method']);
 
 const RANGE_MERGE_GAP_LINES = 3;
 const COMPACT_CALLER_OR_TEST_MAX_LINES = 35;
@@ -141,11 +326,6 @@ function splitIdentifierTokens(identifier: string): string[] {
         .filter((t) => t.length >= 2);
 }
 
-/**
- * Adapter implementing V1's Retriever interface so V1's ContextEngine
- * can budget and assemble exact symbol/file ranges from the V2 Implementation Surface
- * without modifying V1 ContextEngine.
- */
 class SurfaceScopedRetriever implements Retriever {
     constructor(private chunks: SearchResult[]) {}
 
@@ -167,6 +347,11 @@ interface PacketSelectionPlan {
     chunks: CandidateChunk[];
 }
 
+export interface ExplainOptions {
+    authoritativeSpec?: AuthoritativeTaskInput;
+    chatLedgerSnapshot?: unknown;
+}
+
 export class ExplainEngine {
     private intelligence: RepositoryIntelligenceService;
     private lexicalRetriever: FTS5Retriever;
@@ -182,8 +367,43 @@ export class ExplainEngine {
         this.lexicalRetriever = options?.lexicalRetriever ?? new FTS5Retriever(repoRoot);
     }
 
-    public explain(task: string): ExplainResult {
+    public explain(task: string, options?: ExplainOptions): ExplainResult {
+        const chatLedger = options?.chatLedgerSnapshot === undefined
+            ? undefined
+            : parseChatLedgerSnapshot(options.chatLedgerSnapshot);
         const trackedFiles = this.intelligence.getTrackedFiles();
+        const trackedFileSet = new Set(trackedFiles);
+        const quotedPaths = [...task.matchAll(/(["'`])([^\r\n]+?)\1/g)].map(match=>match[2]).filter(part=>/[/\\]/.test(part));
+        const references = [...(task.match(/[\p{L}\p{N}_$./\\-]+/gu) ?? []),...quotedPaths].map((part) =>
+            toPosixPath(part).replace(/^\.\//, '').replace(/\.+$/, '')
+        );
+        const referenceSet = new Set(references);
+        const exactPaths = new Set(trackedFiles.filter((file) => referenceSet.has(file)));
+        if(process.platform==='win32') {
+            const foldedPaths=new Map<string,string|null>();
+            for(const file of trackedFiles) {
+                const key=file.toLowerCase();
+                foldedPaths.set(key,foldedPaths.has(key)?null:file);
+            }
+            for(const reference of references) {
+                const file=foldedPaths.get(reference.toLowerCase());
+                if(file) exactPaths.add(file);
+            }
+        }
+        const qualifiedNames = new Set(references.filter((part) =>
+            !trackedFileSet.has(part) && /^[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+$/u.test(part)
+        ));
+        const qualifiedMatches = new Map<string, SymbolRecord[]>();
+        if (qualifiedNames.size > 0) {
+            for (const file of trackedFiles) {
+                const matches = this.intelligence.getSymbolsInFile(file).filter((symbol) =>
+                    qualifiedNames.has(symbol.id.slice(file.length + 1))
+                );
+                if (matches.length > 0) qualifiedMatches.set(file, matches);
+            }
+        }
+        const anchors = new Set([...exactPaths, ...qualifiedMatches.keys()]);
+        const focused = anchors.size > 0;
 
         const isTestFile = (p: string): boolean =>
             p.startsWith('tests/') ||
@@ -192,7 +412,7 @@ export class ExplainEngine {
             p.includes('.spec.');
 
         // 1. Task Interpretation
-        const interpretation = this.interpretTask(task, trackedFiles);
+        const interpretation = this.interpretTask(task, [...exactPaths]);
         const termSet = new Set(interpretation.extractedTerms);
         const rawLower = task.toLowerCase();
         const explicitlyTargetsCli =
@@ -211,6 +431,7 @@ export class ExplainEngine {
             ranges: LineRange[];
             primaryScore: number;
             definedSymbolMatches: number;
+            enclosingCallerSymbols: Set<string>;
         }
 
         const surfaceMap = new Map<string, MutableSurface>();
@@ -226,6 +447,7 @@ export class ExplainEngine {
                     ranges: [],
                     primaryScore: 0,
                     definedSymbolMatches: 0,
+                    enclosingCallerSymbols: new Set<string>(),
                 };
                 surfaceMap.set(posix, entry);
             }
@@ -249,10 +471,10 @@ export class ExplainEngine {
         };
 
         // 2. Candidate Discovery via V1 FTS5Retriever (full task + per-term queries)
-        const fullTaskHits = this.lexicalRetriever.search(task, 20);
+        const fullTaskHits = focused ? [] : this.lexicalRetriever.search(task, 20);
         for (const hit of fullTaskHits) {
             const normPath = toPosixPath(hit.path);
-            if (!trackedFiles.includes(normPath)) continue;
+            if (!trackedFileSet.has(normPath)) continue;
             addEvidence(
                 normPath,
                 {
@@ -270,12 +492,12 @@ export class ExplainEngine {
         }
 
         const termHitCounts = new Map<string, { terms: Set<string>; line: number }>();
-        for (const term of interpretation.extractedTerms) {
+        for (const term of focused ? [] : interpretation.extractedTerms) {
             if (term.length < 3) continue;
             const hits = this.lexicalRetriever.search(term, 15);
             for (const hit of hits) {
                 const normPath = toPosixPath(hit.path);
-                if (!trackedFiles.includes(normPath)) continue;
+                if (!trackedFileSet.has(normPath)) continue;
                 let info = termHitCounts.get(normPath);
                 if (!info) {
                     info = { terms: new Set<string>(), line: hit.startLine };
@@ -300,12 +522,19 @@ export class ExplainEngine {
         }
 
         // 3. Candidate Discovery via Phase 2 Path & Symbol Matching
-        for (const relPath of trackedFiles) {
+        for (const relPath of focused ? [...anchors].sort() : trackedFiles) {
             const pathTokens = splitIdentifierTokens(relPath);
             const matchedPathTokens = pathTokens.filter((t) => termSet.has(t));
             const uniquePathMatches = Array.from(new Set(matchedPathTokens)).sort();
 
-            if (uniquePathMatches.length > 0) {
+            if (exactPaths.has(relPath)) {
+                addEvidence(relPath, {
+                    signal: 'path_match',
+                    description: 'Explicitly named repository-relative path',
+                    weight: 15,
+                }, true);
+                if (isTestFile(relPath)) getOrCreateSurface(relPath).roles.add('RELEVANT_CONTEXT');
+            } else if (!focused && uniquePathMatches.length > 0) {
                 if (!interpretation.matchedPaths.includes(relPath)) {
                     interpretation.matchedPaths.push(relPath);
                 }
@@ -321,10 +550,21 @@ export class ExplainEngine {
             }
 
             const fileSymbols = this.intelligence.getSymbolsInFile(relPath);
-            for (const sym of fileSymbols) {
+            const explicitSymbols = qualifiedMatches.get(relPath) ?? [];
+            const explicitIds = new Set(explicitSymbols.map((sym) => sym.id));
+            const selectedSymbols = focused
+                ? fileSymbols.filter((sym) => explicitIds.has(sym.id) ||
+                    (exactPaths.has(relPath) && referenceSet.has(sym.name)))
+                : fileSymbols;
+            // A named member is more precise than the entire enclosing class.
+            const namedContainers = focused
+                ? new Set(selectedSymbols.map((sym) => sym.parentSymbolId))
+                : undefined;
+            for (const sym of selectedSymbols) {
+                if (namedContainers?.has(sym.id)) continue;
                 const symLower = sym.name.toLowerCase();
                 const symTokens = splitIdentifierTokens(sym.name);
-                const exactMatch = termSet.has(symLower);
+                const exactMatch = focused || termSet.has(symLower);
                 const overlappingTokens = symTokens.filter((t) => termSet.has(t) && t.length >= 3);
 
                 if (exactMatch || overlappingTokens.length > 0) {
@@ -352,7 +592,7 @@ export class ExplainEngine {
                             description: exactMatch
                                 ? `Defines symbol '${sym.name}' (${sym.kind}, lines ${sym.startLine}-${sym.endLine}) matching task term`
                                 : `Defines symbol '${sym.name}' (${sym.kind}, lines ${sym.startLine}-${sym.endLine}) overlapping task concept(s): ${Array.from(new Set(overlappingTokens)).join(', ')}`,
-                            weight: (exactMatch ? 5 : overlappingTokens.length * 2) + kindBonus,
+                            weight: (explicitIds.has(sym.id) ? 15 : exactMatch ? 5 : overlappingTokens.length * 2) + kindBonus,
                         },
                         true
                     );
@@ -361,7 +601,7 @@ export class ExplainEngine {
         }
 
         // Structural analogue / Entry point discovery when task explicitly targets CLI or MCP
-        if (explicitlyTargetsCli) {
+        if (!focused && explicitlyTargetsCli) {
             if (trackedFiles.includes('src/cli/index.ts')) {
                 const entrySurf = getOrCreateSurface('src/cli/index.ts');
                 entrySurf.roles.add('ARCHITECTURAL_ENTRY_POINT');
@@ -393,7 +633,7 @@ export class ExplainEngine {
             }
         }
 
-        if (explicitlyTargetsMcp) {
+        if (!focused && explicitlyTargetsMcp) {
             for (const mcpFile of ['src/mcp/tools.ts', 'src/mcp/server.ts']) {
                 if (trackedFiles.includes(mcpFile)) {
                     const mcpSurf = getOrCreateSurface(mcpFile);
@@ -431,7 +671,7 @@ export class ExplainEngine {
 
             if (isCliLayer && explicitlyTargetsCli) return false;
             if (isMcpLayer && explicitlyTargetsMcp) return false;
-            if (task.includes(cand.filePath)) return false;
+            if (anchors.has(cand.filePath)) return false;
 
             for (const sym of cand.symbolsMap.values()) {
                 if (termSet.has(sym.name.toLowerCase())) {
@@ -456,9 +696,37 @@ export class ExplainEngine {
             return false;
         };
 
-        const highConfidenceSeeds = allNonTestCandidates.filter(
+        const eligibleSeeds = allNonTestCandidates.filter(
             (s) => s.primaryScore >= 4.0 && !isDelegatingWrapper(s)
         );
+        const singleConcept = new Map<string, {concept:string;moduleMatch:boolean;definitions:number}>();
+        const strongestConceptMatch = new Map<string, {moduleMatch:boolean;definitions:number}>();
+        const compareConceptMatch = (left:{moduleMatch:boolean;definitions:number}, right:{moduleMatch:boolean;definitions:number}) =>
+            Number(left.moduleMatch)-Number(right.moduleMatch) || left.definitions-right.definitions;
+        if (!focused) {
+            for (const seed of eligibleSeeds) {
+                const symbols = [...seed.symbolsMap.values()];
+                if (symbols.length === 0 || symbols.some((sym) => termSet.has(sym.name.toLowerCase()))) continue;
+                const knownTerms = new Set([
+                    ...splitIdentifierTokens(seed.filePath),
+                    ...symbols.flatMap((sym) => splitIdentifierTokens(sym.name)),
+                    ...(termHitCounts.get(seed.filePath)?.terms ?? []),
+                ].filter((term) => termSet.has(term)));
+                if (knownTerms.size !== 1) continue;
+                const [concept] = knownTerms;
+                const moduleMatch = seed.filePath.split('/').some(part=>part.replace(/\.[^.]+$/,'').toLowerCase()===concept);
+                const match = {concept,moduleMatch,definitions:seed.definedSymbolMatches};
+                singleConcept.set(seed.filePath, match);
+                const strongest=strongestConceptMatch.get(concept);
+                if (!strongest || compareConceptMatch(match,strongest)>0) strongestConceptMatch.set(concept,match);
+            }
+        }
+        // A weaker match on the same lone concept supplies context for the
+        // stronger definition rather than starting another graph traversal.
+        const highConfidenceSeeds = eligibleSeeds.filter((seed) => {
+            const match = singleConcept.get(seed.filePath);
+            return !match || compareConceptMatch(match,strongestConceptMatch.get(match.concept)!)===0;
+        });
         const preliminarySeeds =
             highConfidenceSeeds.length > 0
                 ? highConfidenceSeeds
@@ -591,6 +859,42 @@ export class ExplainEngine {
                     if (!lines.includes(ref.line)) {
                         lines.push(ref.line);
                     }
+
+                    // 1. Load canonical symbols for ref.referencingFile
+                    const callerFileSymbols = this.intelligence.getSymbolsInFile(
+                        ref.referencingFile
+                    );
+                    // 2. Filter strictly to callable scopes ('function' | 'method'),
+                    //    excluding variable, class, interface, type, and enum symbols.
+                    const callableSymbols = callerFileSymbols.filter((s) =>
+                        CALLABLE_SYMBOL_KINDS.has(s.kind)
+                    );
+                    // 3. Find callable symbols whose [startLine, endLine] contains ref.line
+                    const enclosingCallableSyms = callableSymbols.filter(
+                        (s) => ref.line >= s.startLine && ref.line <= s.endLine
+                    );
+
+                    if (enclosingCallableSyms.length > 0) {
+                        // 4. Select the most specific callable scope by smallest enclosing line range
+                        enclosingCallableSyms.sort((a, b) => {
+                            const spanDiff =
+                                a.endLine - a.startLine - (b.endLine - b.startLine);
+                            if (spanDiff !== 0) return spanDiff;
+                            if (b.startLine !== a.startLine) return b.startLine - a.startLine;
+                            return a.id.localeCompare(b.id);
+                        });
+                        getOrCreateSurface(ref.referencingFile).enclosingCallerSymbols.add(
+                            enclosingCallableSyms[0].id
+                        );
+                    } else if (
+                        ref.referencingSymbolId &&
+                        callableSymbols.some((s) => s.id === ref.referencingSymbolId)
+                    ) {
+                        // 5. Fallback to ref.referencingSymbolId ONLY if it resolves to a canonical callable symbol
+                        getOrCreateSurface(ref.referencingFile).enclosingCallerSymbols.add(
+                            ref.referencingSymbolId
+                        );
+                    }
                 }
 
                 for (const [refFile, lines] of refsByFile.entries()) {
@@ -699,6 +1003,8 @@ export class ExplainEngine {
                     seed.filePath
                 );
                 for (const ep of connectedEntries) {
+                    if (focused && ep.filePath !== seed.filePath &&
+                        !importers.some((edge) => edge.fromFile === ep.filePath)) continue;
                     allEntryPointsMap.set(ep.filePath, ep);
                     const epSurf = getOrCreateSurface(ep.filePath);
                     epSurf.roles.add('ARCHITECTURAL_ENTRY_POINT');
@@ -725,8 +1031,14 @@ export class ExplainEngine {
         }
 
         const scoredEntries: ScoredSurfaceEntry[] = [];
+        const enclosingCallerMap = new Map<string, string[]>();
 
         for (const surf of surfaceMap.values()) {
+            enclosingCallerMap.set(
+                surf.filePath,
+                Array.from(surf.enclosingCallerSymbols).sort()
+            );
+
             if (surf.roles.size === 0) {
                 surf.roles.add(isTestFile(surf.filePath) ? 'TEST_TARGET' : 'RELEVANT_CONTEXT');
             }
@@ -872,18 +1184,26 @@ export class ExplainEngine {
 
         // 7. Single-Pass Role-Prioritized Selection, Internal V1 ContextEngine Budgeting,
         // and Canonical ImplementationPacket Assembly
-        const selectionPlan = this.buildSurfaceSelectionPlan(rankedFiles, allTestsMap);
+        const selectionPlan = this.buildSurfaceSelectionPlan(rankedFiles, allTestsMap, exactPaths);
         const scopedRetriever = new SurfaceScopedRetriever(selectionPlan.chunks);
         const contextEngine = new ContextEngine(this.repoRoot, scopedRetriever);
         const internalContextPackage = contextEngine.generateContext(task);
 
         const implementationPacket = this.buildImplementationPacket(
             task,
+            interpretation,
+            repositoryAreas,
+            rankedFiles,
             selectionPlan,
             internalContextPackage,
             allTestsMap,
-            dedupedDependencies
+            allEntryPointsMap,
+            dedupedDependencies,
+            dedupedReverseDependencies,
+            enclosingCallerMap,
+            options?.authoritativeSpec
         );
+        if (chatLedger) implementationPacket.persistentProjectState.chatLedger = chatLedger;
 
         return {
             task,
@@ -903,7 +1223,7 @@ export class ExplainEngine {
         };
     }
 
-    private interpretTask(task: string, trackedFiles: string[]): TaskInterpretation {
+    private interpretTask(task: string, matchedPaths: string[]): TaskInterpretation {
         const rawTokens = task
             .replace(/[^\p{L}\p{N}_\-./\\]/gu, ' ')
             .split(/\s+/)
@@ -925,13 +1245,6 @@ export class ExplainEngine {
         if (terms.size === 0) {
             for (const tok of rawTokens) {
                 if (tok.length >= 2) terms.add(tok.toLowerCase());
-            }
-        }
-
-        const matchedPaths: string[] = [];
-        for (const file of trackedFiles) {
-            if (task.includes(file)) {
-                matchedPaths.push(file);
             }
         }
 
@@ -1013,7 +1326,8 @@ export class ExplainEngine {
 
     private buildSurfaceSelectionPlan(
         rankedFiles: FileSurfaceEntry[],
-        testsMap: Map<string, RelatedTestRecord>
+        testsMap: Map<string, RelatedTestRecord>,
+        explicitPaths: ReadonlySet<string>
     ): PacketSelectionPlan {
         const assignedFiles = new Set<string>();
 
@@ -1030,7 +1344,7 @@ export class ExplainEngine {
             if (assignedFiles.has(f.filePath)) continue;
             if (
                 f.roles.includes('RELEVANT_CONTEXT') &&
-                f.evidence.some((e) => e.signal === 'structural_peer')
+                (explicitPaths.has(f.filePath) || f.evidence.some((e) => e.signal === 'structural_peer'))
             ) {
                 relevantContextFiles.push(f);
                 assignedFiles.add(f.filePath);
@@ -1100,8 +1414,6 @@ export class ExplainEngine {
 
             for (const range of fileEntry.relevantRanges) {
                 const start = Math.max(1, range.startLine);
-                // Preserve full consolidated logical ranges for primary targets, relevant context,
-                // and dependencies; bound only callers/entry points and tests to compact windows.
                 const end = isCallerOrTestOnly
                     ? Math.min(
                           lines.length,
@@ -1140,10 +1452,17 @@ export class ExplainEngine {
 
     private buildImplementationPacket(
         task: string,
+        interpretation: TaskInterpretation,
+        repositoryAreas: string[],
+        rankedFiles: FileSurfaceEntry[],
         plan: PacketSelectionPlan,
         contextPackage: ContextPackage,
         testsMap: Map<string, RelatedTestRecord>,
-        dependencies: ImportEdge[]
+        entryPointsMap: Map<string, EntryPointRecord>,
+        dependencies: ImportEdge[],
+        reverseDependencies: ImportEdge[],
+        enclosingCallerMap: Map<string, string[]>,
+        authoritativeSpec?: AuthoritativeTaskInput
     ): ImplementationPacket {
         const budgetedByFile = new Map<string, LineRangeSnippet[]>();
         const reasonLookup = new Map<string, string>();
@@ -1229,11 +1548,6 @@ export class ExplainEngine {
             })
             .filter((t) => t.assertionRanges.length > 0);
 
-        const architecturalInvariants = this.deriveArchitecturalInvariants(
-            plan,
-            dependencies
-        );
-
         const targetSurface: ImplementationPacket['targetSurface'] = {
             primaryTargets,
             dependencies: packetDependencies,
@@ -1245,55 +1559,459 @@ export class ExplainEngine {
             targetSurface.relevantContext = relevantContext;
         }
 
+        // --------------------------------------------------------------------
+        // A. AUTHORITATIVE_TASK Assembly (Zero Hallucination)
+        // --------------------------------------------------------------------
+        const unspecifiedDimensions: UnspecifiedDimension[] = [];
+        if (!authoritativeSpec?.desiredBehavior) {
+            unspecifiedDimensions.push('desiredBehavior');
+        }
+        if (!authoritativeSpec?.explicitRequirements?.length) {
+            unspecifiedDimensions.push('explicitRequirements');
+        }
+        if (!authoritativeSpec?.explicitConstraints?.length) {
+            unspecifiedDimensions.push('explicitConstraints');
+        }
+        if (!authoritativeSpec?.explicitNonGoals?.length) {
+            unspecifiedDimensions.push('explicitNonGoals');
+        }
+        if (!authoritativeSpec?.authoritativeAcceptanceCriteria?.length) {
+            unspecifiedDimensions.push('authoritativeAcceptanceCriteria');
+        }
+
+        const hasAnyArchitectSpec = unspecifiedDimensions.length < 5;
+        const authoritativeCriteriaItems =
+            authoritativeSpec?.authoritativeAcceptanceCriteria ?? [];
+
+        const authoritativeTask: ImplementationPacket['authoritativeTask'] = {
+            rawTask: task,
+            specificationCompleteness: hasAnyArchitectSpec ? 'ARCHITECT_SPECIFIED' : 'TASK_ONLY',
+            unspecifiedDimensions,
+            ...(authoritativeSpec?.desiredBehavior
+                ? { desiredBehavior: authoritativeSpec.desiredBehavior }
+                : {}),
+            ...(authoritativeSpec?.explicitRequirements?.length
+                ? { explicitRequirements: [...authoritativeSpec.explicitRequirements] }
+                : {}),
+            ...(authoritativeSpec?.explicitConstraints?.length
+                ? { explicitConstraints: [...authoritativeSpec.explicitConstraints] }
+                : {}),
+            ...(authoritativeSpec?.explicitNonGoals?.length
+                ? { explicitNonGoals: [...authoritativeSpec.explicitNonGoals] }
+                : {}),
+            authoritativeAcceptanceCriteria: {
+                status: authoritativeCriteriaItems.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                items: [...authoritativeCriteriaItems],
+                ...(authoritativeCriteriaItems.length === 0
+                    ? {
+                          note: 'No authoritative acceptance criteria were supplied by the user/architect.',
+                      }
+                    : {}),
+            },
+        };
+
+        // --------------------------------------------------------------------
+        // B. PERSISTENT_PROJECT_STATE Assembly
+        // --------------------------------------------------------------------
+        const stateInspection = inspectPersistentProjectState(this.repoRoot);
+        const persistentProjectState: ImplementationPacket['persistentProjectState'] = {
+            availableStateFiles: {
+                status: stateInspection.availableStateFiles.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                items: stateInspection.availableStateFiles,
+                ...(stateInspection.availableStateFiles.length === 0
+                    ? { note: 'No .framer state files found on disk.' }
+                    : {}),
+            },
+            relevantDecisions: {
+                status: stateInspection.decisions.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                items: stateInspection.decisions,
+                ...(stateInspection.decisions.length === 0
+                    ? { note: 'No authored architectural decisions found in .framer/decisions.md.' }
+                    : {}),
+            },
+            ...(stateInspection.projectConstraints.length > 0
+                ? {
+                      relevantConstraints: {
+                          status: 'POPULATED' as const,
+                          items: stateInspection.projectConstraints,
+                      },
+                  }
+                : {}),
+            ...(stateInspection.activeTasks.length > 0
+                ? {
+                      relevantTaskState: {
+                          status: 'POPULATED' as const,
+                          items: stateInspection.activeTasks,
+                      },
+                  }
+                : {}),
+        };
+
+        // --------------------------------------------------------------------
+        // C. REPOSITORY_FACTS Assembly (Observed Current Implementation State)
+        // --------------------------------------------------------------------
+        const hasAnyMatchedCandidate = primaryTargets.length > 0 || relevantContext.length > 0;
+
+        const capabilityMap = new Map<string, ExistingCapabilityFact>();
+        for (const pt of primaryTargets) {
+            for (const sym of pt.symbolsToModifyOrExtend) {
+                capabilityMap.set(sym.id, {
+                    symbolId: sym.id,
+                    name: sym.name,
+                    kind: sym.kind,
+                    filePath: sym.filePath,
+                    startLine: sym.startLine,
+                    endLine: sym.endLine,
+                    exported: sym.exported,
+                });
+            }
+        }
+        for (const dep of packetDependencies) {
+            for (const sym of dep.providedSymbols) {
+                if (!capabilityMap.has(sym.id)) {
+                    capabilityMap.set(sym.id, {
+                        symbolId: sym.id,
+                        name: sym.name,
+                        kind: sym.kind,
+                        filePath: sym.filePath,
+                        startLine: sym.startLine,
+                        endLine: sym.endLine,
+                        exported: sym.exported,
+                    });
+                }
+            }
+        }
+        const existingCapabilitiesList = Array.from(capabilityMap.values()).sort((a, b) =>
+            a.symbolId.localeCompare(b.symbolId)
+        );
+
+        const dependencyContractsList: DependencyContractFact[] = packetDependencies.map((d) => {
+            const matchingEdges = dependencies.filter((e) => e.resolvedFile === d.filePath);
+            const importedBy = Array.from(new Set(matchingEdges.map((e) => e.fromFile))).sort();
+            const importedSymbols = Array.from(
+                new Set(matchingEdges.flatMap((e) => e.importedSymbols))
+            ).sort();
+            return {
+                filePath: d.filePath,
+                importedBy,
+                importedSymbols,
+                providedSymbols: d.providedSymbols,
+                contractExcerpts: d.codeRanges,
+            };
+        });
+
+        const callerTopologyList: CallerTopologyFact[] = callersAndEntryPoints.map((c) => {
+            const matchingRevEdges = reverseDependencies.filter((e) => e.fromFile === c.filePath);
+            const importedTargetFiles = Array.from(
+                new Set(
+                    matchingRevEdges
+                        .map((e) => e.resolvedFile)
+                        .filter((v): v is string => Boolean(v))
+                )
+            ).sort();
+            const importedSymbols = Array.from(
+                new Set(matchingRevEdges.flatMap((e) => e.importedSymbols))
+            ).sort();
+            const ep = entryPointsMap.get(c.filePath);
+            return {
+                filePath: c.filePath,
+                isArchitecturalEntryPoint: ep !== undefined || c.role === 'ARCHITECTURAL_ENTRY_POINT',
+                ...(ep ? { entryPointKind: ep.kind } : {}),
+                importedTargetFiles,
+                importedSymbols,
+                enclosingCallerSymbols: enclosingCallerMap.get(c.filePath) ?? [],
+                callSiteExcerpts: c.invocationSites,
+            };
+        });
+
+        const relatedTestsFacts: RelatedTestFact[] = testTargets.map((t) => {
+            const rec = testsMap.get(t.filePath);
+            return {
+                testFile: t.filePath,
+                relationship: t.relationship,
+                importedTargetFiles: rec?.importedTargetFiles ?? [],
+                assertionExcerpts: t.assertionRanges,
+            };
+        });
+
+        const verificationCommandsList = this.deriveVerificationCommands(relatedTestsFacts);
+
+        const resolveRepoFactStatus = <T>(items: T[]): FieldResolution<T> => {
+            if (items.length > 0) {
+                return { status: 'POPULATED', items };
+            }
+            if (!hasAnyMatchedCandidate) {
+                return {
+                    status: 'NOT_APPLICABLE',
+                    items: [],
+                    note: 'No existing candidate surface matched in the repository.',
+                };
+            }
+            return {
+                status: 'EMPTY_FOUND',
+                items: [],
+            };
+        };
+
+        const repositoryFacts: ImplementationPacket['repositoryFacts'] = {
+            existingCapabilities: resolveRepoFactStatus(existingCapabilitiesList),
+            dependencyContracts: resolveRepoFactStatus(dependencyContractsList),
+            callerAndEntryTopology: resolveRepoFactStatus(callerTopologyList),
+            structuralVerification: {
+                relatedTests: resolveRepoFactStatus(relatedTestsFacts),
+                verificationCommands: {
+                    status: verificationCommandsList.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                    items: verificationCommandsList,
+                },
+            },
+        };
+
+        // --------------------------------------------------------------------
+        // D. FRAMER_ANALYSIS Assembly (Non-Authoritative Guidance & Discrepancies)
+        // --------------------------------------------------------------------
+        const primarySurfaceItems: PrimaryModificationSurfaceEntry[] = primaryTargets.map(
+            (pt, idx) => {
+                const rankedEntry = rankedFiles.find((r) => r.filePath === pt.filePath);
+                return {
+                    filePath: pt.filePath,
+                    confidenceRank: idx + 1,
+                    evidence: rankedEntry?.evidence ?? [],
+                    candidateSymbols: pt.symbolsToModifyOrExtend,
+                    orientationExcerpts: pt.codeRanges,
+                };
+            }
+        );
+
+        const discrepancies = this.detectArchitectureDiscrepancies(
+            stateInspection.decisions,
+            authoritativeSpec?.explicitConstraints ?? [],
+            plan.primaryFiles.map((f) => f.filePath)
+        );
+
+        const hasAuthoritativeRules =
+            stateInspection.decisions.length > 0 ||
+            Boolean(authoritativeSpec?.explicitConstraints?.length);
+
+        const structuralPeerItems: StructuralPeerEntry[] = relevantContext.map((rc) => {
+            const rankedEntry = rankedFiles.find((r) => r.filePath === rc.filePath);
+            const peerEv = rankedEntry?.evidence.find((e) => e.signal === 'structural_peer');
+            return {
+                filePath: rc.filePath,
+                rationale: peerEv?.description ?? 'Structural peer demonstrating subsystem pattern',
+                relevantSymbols: rc.relevantSymbols,
+                patternExcerpts: rc.codeRanges,
+            };
+        });
+
+        const inspectionPointers: InspectionLocationPointer[] = [];
+        for (const f of plan.primaryFiles) {
+            for (const r of f.relevantRanges) {
+                inspectionPointers.push({
+                    filePath: f.filePath,
+                    startLine: r.startLine,
+                    endLine: r.endLine,
+                    reason: r.reason,
+                });
+            }
+        }
+
+        const framerAnalysis: ImplementationPacket['framerAnalysis'] = {
+            primaryModificationSurface: {
+                status: primarySurfaceItems.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                items: primarySurfaceItems,
+            },
+            architectureDiscrepancies: {
+                status: !hasAuthoritativeRules
+                    ? 'NOT_APPLICABLE'
+                    : discrepancies.length > 0
+                      ? 'POPULATED'
+                      : 'EMPTY_FOUND',
+                items: discrepancies,
+                ...(!hasAuthoritativeRules
+                    ? {
+                          note: 'No authoritative architectural decisions or explicit constraints were specified to evaluate against.',
+                      }
+                    : {}),
+            },
+            taskClassification: {
+                inferredCategory: this.inferTaskCategory(task),
+                extractedTerms: interpretation.extractedTerms,
+                matchedRepositoryAreas: repositoryAreas,
+            },
+            structuralPeers: {
+                status: structuralPeerItems.length > 0 ? 'POPULATED' : 'NOT_APPLICABLE',
+                items: structuralPeerItems,
+            },
+            recommendedInspectionOrder: {
+                status: inspectionPointers.length > 0 ? 'POPULATED' : 'EMPTY_FOUND',
+                items: inspectionPointers,
+            },
+        };
+
+        // --------------------------------------------------------------------
+        // E. DIAGNOSTIC_TELEMETRY Assembly
+        // --------------------------------------------------------------------
+        const diagnosticTelemetry: ImplementationPacket['diagnosticTelemetry'] = {
+            budgetInfo: contextPackage.budgetInfo,
+            rankedFiles,
+            rawInterpretation: interpretation,
+        };
+
         return {
+            authoritativeTask,
+            persistentProjectState,
+            repositoryFacts,
+            framerAnalysis,
+            diagnosticTelemetry,
             task,
             projectState: contextPackage.stateContent,
             targetSurface,
-            architecturalInvariants,
+            architecturalInvariants: [],
             budgetInfo: contextPackage.budgetInfo,
         };
     }
 
-    /**
-     * Derives strictly code-grounded architectural invariants (Retriever interface boundary,
-     * path-security containment, and token-budget contracts).
-     */
-    private deriveArchitecturalInvariants(
-        plan: PacketSelectionPlan,
-        dependencies: ImportEdge[]
-    ): string[] {
-        const invariants: string[] = [];
-        const primaryPaths = new Set(plan.primaryFiles.map((f) => f.filePath));
-        const depPaths = new Set(plan.dependencyFiles.map((f) => f.filePath));
+    private inferTaskCategory(
+        task: string
+    ): NonNullable<ImplementationPacket['framerAnalysis']['taskClassification']>['inferredCategory'] {
+        const lower = task.toLowerCase();
+        if (/\b(add|create|new|introduce)\b/.test(lower)) {
+            return 'NEW_CAPABILITY_OR_COMMAND';
+        }
+        if (/\b(interface|contract|schema|type|signature)\b/.test(lower)) {
+            return 'CONTRACT_OR_INTERFACE_UPDATE';
+        }
+        if (/\b(change|modify|update|fix|refactor|replace)\b/.test(lower)) {
+            return 'BEHAVIOR_MODIFICATION';
+        }
+        return 'GENERAL_INVESTIGATION';
+    }
 
-        if (
-            primaryPaths.has('src/core/context/engine.ts') ||
-            depPaths.has('src/core/retrieval/interface.ts')
-        ) {
-            invariants.push(
-                'Retriever Interface Boundary: ContextEngine (src/core/context/engine.ts) must remain decoupled from SQLite persistence and interact with retrieval strictly via the Retriever interface (src/core/retrieval/interface.ts).'
-            );
+    private deriveVerificationCommands(relatedTests: RelatedTestFact[]): string[] {
+        const commands: string[] = [];
+        const pkgPath = path.join(this.repoRoot, 'package.json');
+        if (fs.existsSync(pkgPath)) {
+            try {
+                const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+                if (pkg?.scripts?.build) {
+                    commands.push('npm run build');
+                }
+            } catch {
+                // Ignore malformed package.json
+            }
+        }
+        for (const t of relatedTests) {
+            if (t.relationship === 'direct_import') {
+                commands.push(`npx tsx ${t.testFile}`);
+            }
+        }
+        return commands;
+    }
+
+    private detectArchitectureDiscrepancies(
+        decisions: ProjectDecisionRecord[],
+        explicitConstraints: string[],
+        candidateFiles: string[]
+    ): ArchitectureDiscrepancyRecord[] {
+        const discrepancies: ArchitectureDiscrepancyRecord[] = [];
+        const rules: { text: string; source: '.framer/decisions.md' | 'authoritativeTask' }[] = [
+            ...decisions.map((d) => ({
+                text: d.decisionText,
+                source: '.framer/decisions.md' as const,
+            })),
+            ...explicitConstraints.map((c) => ({
+                text: c,
+                source: 'authoritativeTask' as const,
+            })),
+        ];
+
+        if (rules.length === 0) return [];
+
+        const filesToCheck =
+            candidateFiles.length > 0 ? candidateFiles : this.intelligence.getTrackedFiles();
+
+        for (const rule of rules) {
+            const lowerRule = rule.text.toLowerCase();
+            const forbidsSqliteOrDb =
+                (lowerRule.includes('must not') ||
+                    lowerRule.includes('never') ||
+                    lowerRule.includes('decoupled from')) &&
+                (lowerRule.includes('sqlite') ||
+                    lowerRule.includes('better-sqlite3') ||
+                    lowerRule.includes('indexer/db') ||
+                    lowerRule.includes('db.ts'));
+
+            const forbidsProviderLeak =
+                (lowerRule.includes('must not') || lowerRule.includes('never')) &&
+                (lowerRule.includes('ts-morph') || lowerRule.includes('tree-sitter'));
+
+            const forbidsStdout =
+                (lowerRule.includes('must not') || lowerRule.includes('never')) &&
+                lowerRule.includes('stdout');
+
+            for (const filePath of filesToCheck) {
+                const fileName = path.basename(filePath, path.extname(filePath)).toLowerCase();
+                const ruleMentionsFileOrEngine =
+                    lowerRule.includes(filePath.toLowerCase()) ||
+                    lowerRule.includes(fileName) ||
+                    (filePath.includes('context/engine') && lowerRule.includes('contextengine')) ||
+                    (filePath.includes('mcp/') && lowerRule.includes('mcp')) ||
+                    (filePath.includes('v2/intelligence') && lowerRule.includes('intelligence'));
+
+                if (!ruleMentionsFileOrEngine) continue;
+
+                const imports = this.intelligence.getImportsOfFile(filePath);
+
+                if (forbidsSqliteOrDb) {
+                    const violatingImport = imports.find(
+                        (imp) =>
+                            imp.rawSpecifier === 'better-sqlite3' ||
+                            imp.rawSpecifier.includes('indexer/db') ||
+                            imp.resolvedFile === 'src/core/indexer/db.ts'
+                    );
+                    if (violatingImport) {
+                        discrepancies.push({
+                            authoritativeRule: rule.text,
+                            authoritativeSource: rule.source,
+                            observedFact: `${filePath} currently imports '${violatingImport.rawSpecifier}' at line ${violatingImport.line}`,
+                            affectedFiles: [filePath],
+                        });
+                    }
+                }
+
+                if (forbidsProviderLeak) {
+                    const violatingProvider = imports.find(
+                        (imp) =>
+                            imp.rawSpecifier === 'ts-morph' || imp.rawSpecifier === 'tree-sitter'
+                    );
+                    if (violatingProvider) {
+                        discrepancies.push({
+                            authoritativeRule: rule.text,
+                            authoritativeSource: rule.source,
+                            observedFact: `${filePath} currently imports '${violatingProvider.rawSpecifier}' at line ${violatingProvider.line}`,
+                            affectedFiles: [filePath],
+                        });
+                    }
+                }
+
+                if (forbidsStdout && filePath.startsWith('src/mcp/')) {
+                    const safeAbs = validateSafePath(this.repoRoot, filePath);
+                    if (fs.existsSync(safeAbs)) {
+                        const rawContent = fs.readFileSync(safeAbs, 'utf-8');
+                        if (/\bconsole\.log\s*\(/.test(rawContent)) {
+                            discrepancies.push({
+                                authoritativeRule: rule.text,
+                                authoritativeSource: rule.source,
+                                observedFact: `${filePath} currently invokes console.log() which writes to stdout`,
+                                affectedFiles: [filePath],
+                            });
+                        }
+                    }
+                }
+            }
         }
 
-        if (
-            depPaths.has('src/core/repository/paths.ts') ||
-            dependencies.some((d) => d.resolvedFile === 'src/core/repository/paths.ts')
-        ) {
-            invariants.push(
-                'Repository Path-Security Boundary: All repository file reads and path resolutions must enforce containment via validateSafePath / isPathInsideRepo (src/core/repository/paths.ts).'
-            );
-        }
-
-        if (
-            primaryPaths.has('src/core/context/engine.ts') ||
-            depPaths.has('src/core/config/index.ts')
-        ) {
-            invariants.push(
-                'Token Budget Contract: Context generation must enforce the configured tokenBudget ceiling from getConfig (src/core/config/index.ts) such that budgetInfo.totalTokens (stateTokens + codeTokens) never exceeds budgetInfo.budgetTokens.'
-            );
-        }
-
-        return invariants;
+        return discrepancies;
     }
 
     private dedupeImportEdges(edges: ImportEdge[]): ImportEdge[] {

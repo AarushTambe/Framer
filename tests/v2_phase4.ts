@@ -1,13 +1,16 @@
+// tests/v2_phase4.ts
 import crypto from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { runInit } from '../src/cli/commands/init';
-import { runIndex } from '../src/core/indexer/index';
-import { ExplainEngine } from '../src/v2/explain/index';
-
-const REPO_ROOT = path.resolve(__dirname, '..');
-const CLI_PATH = path.resolve(REPO_ROOT, 'src/cli/index.ts');
+import ts from 'typescript';
+import { getVerificationFixture } from './verification-fixture';
+const REPO_ROOT = getVerificationFixture();
+const BUILD = path.join(REPO_ROOT, 'dist');
+const CLI_PATH = path.join(BUILD, 'cli/index.js');
+const { runInit }: typeof import('../src/cli/commands/init') = require(path.join(BUILD, 'cli/commands/init.js'));
+const { runIndex }: typeof import('../src/core/indexer/index') = require(path.join(BUILD, 'core/indexer/index.js'));
+const { ExplainEngine }: typeof import('../src/v2/explain/index') = require(path.join(BUILD, 'v2/explain/index.js'));
 
 function assert(condition: unknown, message: string): void {
     if (!condition) {
@@ -45,61 +48,73 @@ function runV2Phase4Tests() {
     const packet = result.implementationPacket;
 
     // 1. Single External Context Representation & Semantically Grounded Primary Target Role
-    assert(packet.task === task, 'Packet task must match input task');
+    assert(
+        packet.authoritativeTask.rawTask === task && packet.task === task,
+        'Packet authoritativeTask.rawTask must match input task'
+    );
     assert(
         !('contextPackage' in (result as unknown as Record<string, unknown>)),
         'ExplainResult must expose implementationPacket as the single external context representation without contextPackage'
     );
+    const telemetryBudget = packet.diagnosticTelemetry?.budgetInfo ?? packet.budgetInfo;
     assert(
-        packet.budgetInfo.totalTokens ===
-            packet.budgetInfo.stateTokens + packet.budgetInfo.codeTokens &&
-            packet.budgetInfo.totalTokens > 0,
-        'ImplementationPacket budgetInfo must be populated by internal ContextEngine budgeting'
+        telemetryBudget.totalTokens ===
+            telemetryBudget.stateTokens + telemetryBudget.codeTokens &&
+            telemetryBudget.totalTokens > 0,
+        'ImplementationPacket diagnosticTelemetry.budgetInfo must be populated by internal ContextEngine budgeting'
     );
     assert(
-        packet.targetSurface.primaryTargets.length === 1 &&
-            packet.targetSurface.primaryTargets[0].filePath === 'src/core/context/engine.ts' &&
-            packet.targetSurface.primaryTargets[0].role === 'LIKELY_MODIFICATION_TARGET',
-        `Expected src/core/context/engine.ts as the sole LIKELY_MODIFICATION_TARGET, got [${packet.targetSurface.primaryTargets.map((t) => `${t.filePath}:${t.role}`).join(', ')}]`
+        packet.framerAnalysis.primaryModificationSurface.items.length === 1 &&
+            packet.framerAnalysis.primaryModificationSurface.items[0].filePath ===
+                'src/core/context/engine.ts' &&
+            packet.targetSurface.primaryTargets.length === 1 &&
+            packet.targetSurface.primaryTargets[0].filePath === 'src/core/context/engine.ts',
+        `Expected src/core/context/engine.ts as the sole primary modification target, got [${packet.framerAnalysis.primaryModificationSurface.items.map((t) => t.filePath).join(', ')}]`
     );
     assert(
-        !packet.targetSurface.primaryTargets.some(
+        !packet.framerAnalysis.primaryModificationSurface.items.some(
             (t) => t.filePath === 'src/cli/commands/context.ts'
         ),
         'Expected wrapper src/cli/commands/context.ts NOT to be classified as a primary modification target'
     );
     console.log(
-        '[PASS] 1. Single Canonical Representation & Primary Target Semantics: src/core/context/engine.ts is the sole LIKELY_MODIFICATION_TARGET.'
+        '[PASS] 1. Single Canonical Representation & Primary Target Semantics: src/core/context/engine.ts is the sole primary modification surface.'
     );
 
-    // 2. Fresh-Session Implementation Sufficiency (Content-Level Verification)
-    const engineTarget = packet.targetSurface.primaryTargets[0];
+    // 2. Fresh-Session Implementation Sufficiency & Authority Separation
+    const engineTarget = packet.framerAnalysis.primaryModificationSurface.items[0];
     assert(
-        engineTarget.symbolsToModifyOrExtend.some((s) => s.name === 'ContextEngine') &&
-            engineTarget.symbolsToModifyOrExtend.some((s) => s.name === 'generateContext') &&
-            engineTarget.symbolsToModifyOrExtend.some((s) => s.name === 'ContextPackage'),
-        'Expected ContextEngine, generateContext, and ContextPackage in engine.ts symbolsToModifyOrExtend'
+        engineTarget.candidateSymbols.some((s) => s.name === 'ContextEngine') &&
+            engineTarget.candidateSymbols.some((s) => s.name === 'generateContext') &&
+            engineTarget.candidateSymbols.some((s) => s.name === 'ContextPackage'),
+        'Expected ContextEngine, generateContext, and ContextPackage in engine.ts candidateSymbols'
     );
+    const engineText = fs.readFileSync(path.join(REPO_ROOT, engineTarget.filePath), 'utf8');
+    const engineSource = ts.createSourceFile(engineTarget.filePath, engineText, ts.ScriptTarget.Latest, true);
+    const engineClass = engineSource.statements.find(
+        statement => ts.isClassDeclaration(statement) && statement.name?.text === 'ContextEngine'
+    );
+    if (!engineClass) throw new Error('ContextEngine class is missing from the verification fixture');
+    const classStart = engineSource.getLineAndCharacterOfPosition(engineClass.getStart(engineSource)).line + 1;
+    const classEnd = engineSource.getLineAndCharacterOfPosition(engineClass.getEnd()).line + 1;
+    const excerpt = engineTarget.orientationExcerpts.find(range => range.startLine <= classStart && range.endLine >= classEnd);
     assert(
-        engineTarget.codeRanges.some(
-            (r) =>
-                r.startLine === 5 &&
-                r.endLine === 82 &&
-                r.content.includes('generateContext(task: string): ContextPackage') &&
-                r.content.includes('this.retriever.search(task)') &&
-                r.content.includes('getProjectState(this.repoRoot)')
-        ),
-        'Expected engine.ts codeRanges to contain the full untruncated logical range (5-82) of generateContext and ContextEngine'
+        excerpt !== undefined &&
+            excerpt.content === engineText.split('\n').slice(excerpt.startLine - 1, excerpt.endLine).join('\n') &&
+            excerpt.content.includes('generateContext(task: string, request: Readonly<ContextRequest>') &&
+            excerpt.content.includes('this.retriever.search(task, 1000)') &&
+            excerpt.content.includes('getProjectState(this.repoRoot, readMetadata)'),
+        `Expected engine.ts orientationExcerpts to contain the full, exact ContextEngine class (${classStart}-${classEnd}) and its context generation calls`
     );
 
-    const retrieverDep = packet.targetSurface.dependencies.find(
+    const retrieverDep = packet.repositoryFacts.dependencyContracts.items.find(
         (d) => d.filePath === 'src/core/retrieval/interface.ts'
     );
     assert(
         retrieverDep !== undefined &&
             retrieverDep.providedSymbols.some((s) => s.name === 'Retriever') &&
             retrieverDep.providedSymbols.some((s) => s.name === 'SearchResult') &&
-            retrieverDep.codeRanges.some(
+            retrieverDep.contractExcerpts.some(
                 (r) =>
                     r.content.includes('export interface Retriever') &&
                     r.content.includes('search(query: string, limit?: number): SearchResult[]')
@@ -107,47 +122,47 @@ function runV2Phase4Tests() {
         'Expected src/core/retrieval/interface.ts dependency with Retriever & SearchResult contracts'
     );
 
-    const configDep = packet.targetSurface.dependencies.find(
+    const configDep = packet.repositoryFacts.dependencyContracts.items.find(
         (d) => d.filePath === 'src/core/config/index.ts'
     );
     assert(
         configDep !== undefined &&
             configDep.providedSymbols.some((s) => s.name === 'getConfig') &&
-            configDep.codeRanges.some(
+            configDep.contractExcerpts.some(
                 (r) => r.content.includes('export function getConfig') && r.content.includes('tokenBudget')
             ),
         'Expected src/core/config/index.ts dependency with getConfig implementation'
     );
 
-    const stateDep = packet.targetSurface.dependencies.find(
+    const stateDep = packet.repositoryFacts.dependencyContracts.items.find(
         (d) => d.filePath === 'src/core/state/index.ts'
     );
     assert(
         stateDep !== undefined &&
             stateDep.providedSymbols.some((s) => s.name === 'getProjectState') &&
-            stateDep.codeRanges.some((r) => r.content.includes('export function getProjectState')),
+            stateDep.contractExcerpts.some((r) => r.content.includes('export function getProjectState')),
         'Expected src/core/state/index.ts dependency with getProjectState implementation'
     );
 
-    const contextCliCaller = packet.targetSurface.callersAndEntryPoints.find(
+    const contextCliCaller = packet.repositoryFacts.callerAndEntryTopology.items.find(
         (c) => c.filePath === 'src/cli/commands/context.ts'
     );
     assert(
         contextCliCaller !== undefined &&
-            contextCliCaller.invocationSites.some(
+            contextCliCaller.callSiteExcerpts.some(
                 (s) =>
                     s.content.includes('new ContextEngine') &&
-                    s.content.includes('engine.generateContext(task)')
+                    s.content.includes('engine.generateContext(task, request, linkedState,')
             ),
         'Expected caller src/cli/commands/context.ts to include actual ContextEngine.generateContext invocation site'
     );
 
-    const mcpToolsCaller = packet.targetSurface.callersAndEntryPoints.find(
+    const mcpToolsCaller = packet.repositoryFacts.callerAndEntryTopology.items.find(
         (c) => c.filePath === 'src/mcp/tools.ts'
     );
     assert(
         mcpToolsCaller !== undefined &&
-            mcpToolsCaller.invocationSites.some(
+            mcpToolsCaller.callSiteExcerpts.some(
                 (s) =>
                     s.content.includes('new ContextEngine') &&
                     s.content.includes('engine.generateContext')
@@ -155,15 +170,15 @@ function runV2Phase4Tests() {
         'Expected caller src/mcp/tools.ts to include actual ContextEngine.generateContext invocation site'
     );
 
-    const phase3Test = packet.targetSurface.testTargets.find(
-        (t) => t.filePath === 'tests/phase3.ts'
+    const phase3Test = packet.repositoryFacts.structuralVerification.relatedTests.items.find(
+        (t) => t.testFile === 'tests/phase3.ts'
     );
-    const phase5Test = packet.targetSurface.testTargets.find(
-        (t) => t.filePath === 'tests/phase5.ts'
+    const phase5Test = packet.repositoryFacts.structuralVerification.relatedTests.items.find(
+        (t) => t.testFile === 'tests/phase5.ts'
     );
     assert(
         phase3Test !== undefined &&
-            phase3Test.assertionRanges.some(
+            phase3Test.assertionExcerpts.some(
                 (r) =>
                     r.content.includes("engine.generateContext('authentication')") &&
                     r.content.includes('context.budgetInfo.totalTokens')
@@ -172,7 +187,7 @@ function runV2Phase4Tests() {
     );
     assert(
         phase5Test !== undefined &&
-            phase5Test.assertionRanges.some(
+            phase5Test.assertionExcerpts.some(
                 (r) =>
                     r.content.includes('engine.generateContext("workflow")') &&
                     r.content.includes('ctx.budgetInfo.totalTokens')
@@ -180,25 +195,25 @@ function runV2Phase4Tests() {
         'Expected tests/phase5.ts to include actual generateContext & budgetInfo behavioral assertions'
     );
 
+    // Authority model check: No hardcoded architectural invariants are invented;
+    // persistentProjectState reflects .framer/* state and deprecated architecturalInvariants is empty
     assert(
-        packet.projectState.includes('project.md') &&
-            packet.architecturalInvariants.some((inv) => inv.includes('Retriever Interface Boundary')) &&
-            packet.architecturalInvariants.some((inv) => inv.includes('Token Budget Contract')) &&
-            !packet.architecturalInvariants.some((inv) => inv.includes('Project State')) &&
-            !packet.architecturalInvariants.some((inv) => inv.includes('Caller Import Contracts')),
-        `Expected strictly code-grounded architectural invariants, got: ${JSON.stringify(packet.architecturalInvariants)}`
+        packet.persistentProjectState.availableStateFiles.items.includes('.framer/project.md') &&
+            packet.persistentProjectState.availableStateFiles.items.includes('.framer/decisions.md') &&
+            packet.architecturalInvariants.length === 0,
+        `Expected zero hardcoded architecturalInvariants and valid persistentProjectState pointers, got architecturalInvariants=${JSON.stringify(packet.architecturalInvariants)}`
     );
     console.log(
-        '[PASS] 2. Fresh-Session Sufficiency: Verified primary implementation body, dependency contracts, caller invocation sites, test assertions, project state, and clean architectural invariants.'
+        '[PASS] 2. Fresh-Session Sufficiency & Authority Model: Verified primary implementation body, dependency contracts, caller invocation sites, test assertions, persistent project state pointers, and zero hardcoded invariants.'
     );
 
     // 3. Level 1 File-Level Deduplication
     const sectionFiles: string[] = [
-        ...packet.targetSurface.primaryTargets.map((x) => x.filePath),
-        ...(packet.targetSurface.relevantContext?.map((x) => x.filePath) ?? []),
-        ...packet.targetSurface.dependencies.map((x) => x.filePath),
-        ...packet.targetSurface.callersAndEntryPoints.map((x) => x.filePath),
-        ...packet.targetSurface.testTargets.map((x) => x.filePath),
+        ...packet.framerAnalysis.primaryModificationSurface.items.map((x) => x.filePath),
+        ...(packet.framerAnalysis.structuralPeers?.items.map((x) => x.filePath) ?? []),
+        ...packet.repositoryFacts.dependencyContracts.items.map((x) => x.filePath),
+        ...packet.repositoryFacts.callerAndEntryTopology.items.map((x) => x.filePath),
+        ...packet.repositoryFacts.structuralVerification.relatedTests.items.map((x) => x.testFile),
     ];
     const uniqueSectionFiles = new Set(sectionFiles);
     assert(
@@ -211,13 +226,15 @@ function runV2Phase4Tests() {
 
     // 4. Level 2 Symbol-Level Deduplication
     const allSymbolIds: string[] = [
-        ...packet.targetSurface.primaryTargets.flatMap((t) =>
-            t.symbolsToModifyOrExtend.map((s) => s.id)
+        ...packet.framerAnalysis.primaryModificationSurface.items.flatMap((t) =>
+            t.candidateSymbols.map((s) => s.id)
         ),
-        ...(packet.targetSurface.relevantContext?.flatMap((c) =>
+        ...(packet.framerAnalysis.structuralPeers?.items.flatMap((c) =>
             c.relevantSymbols.map((s) => s.id)
         ) ?? []),
-        ...packet.targetSurface.dependencies.flatMap((d) => d.providedSymbols.map((s) => s.id)),
+        ...packet.repositoryFacts.dependencyContracts.items.flatMap((d) =>
+            d.providedSymbols.map((s) => s.id)
+        ),
     ];
     assert(
         allSymbolIds.length === new Set(allSymbolIds).size,
@@ -228,24 +245,29 @@ function runV2Phase4Tests() {
     );
 
     // 5. Level 3 & Level 4 Range and Relationship Deduplication
-    const explainCaller = packet.targetSurface.callersAndEntryPoints.find(
+    const explainCaller = packet.repositoryFacts.callerAndEntryTopology.items.find(
         (c) => c.filePath === 'src/v2/explain/index.ts'
     );
     if (explainCaller) {
         assert(
-            explainCaller.invocationSites.length === 1 &&
-                explainCaller.invocationSites[0].startLine > 100 &&
-                explainCaller.invocationSites[0].content.includes('contextEngine.generateContext'),
-            `Expected src/v2/explain/index.ts caller range to contain only the body invocation site, got lines ${explainCaller.invocationSites.map((r) => `${r.startLine}-${r.endLine}`).join(', ')}`
+            explainCaller.callSiteExcerpts.length === 1 &&
+                explainCaller.callSiteExcerpts[0].startLine > 100 &&
+                explainCaller.callSiteExcerpts[0].content.includes('contextEngine.generateContext'),
+            `Expected src/v2/explain/index.ts caller range to contain only the body invocation site, got lines ${explainCaller.callSiteExcerpts.map((r) => `${r.startLine}-${r.endLine}`).join(', ')}`
         );
     }
     const mcpRanked = result.rankedFiles.find((f) => f.filePath === 'src/mcp/tools.ts');
+    const mcpReferences = fs.readFileSync(path.join(REPO_ROOT, 'src/mcp/tools.ts'), 'utf8')
+        .split(/\r?\n/)
+        .flatMap((line, index) => /\bContextEngine\b/.test(line) ? [index + 1] : []);
     assert(
-        mcpRanked !== undefined &&
+        mcpReferences.length === 2 &&
+            mcpRanked !== undefined &&
             mcpRanked.evidence.some(
-                (e) => e.signal === 'reference_match' && e.description.includes('lines 5, 71')
+                (e) => e.signal === 'reference_match' &&
+                    e.description === `References symbol 'ContextEngine' (lines ${mcpReferences.join(', ')})`
             ),
-        'Expected Level 4 relationship evidence on src/mcp/tools.ts to aggregate all reference lines (lines 5, 71)'
+        'Expected Level 4 relationship evidence on src/mcp/tools.ts to aggregate both ContextEngine references'
     );
     console.log(
         '[PASS] 5. Level 3 & 4 Range/Relationship Deduplication: Multi-line references aggregated; zero import-only or type-header caller chunks.'
@@ -266,14 +288,14 @@ function runV2Phase4Tests() {
 
     // 7. Token Efficiency (Budget is a ceiling, not a target to fill)
     assert(
-        packet.budgetInfo.totalTokens > 0 &&
-            packet.budgetInfo.totalTokens ===
-                packet.budgetInfo.stateTokens + packet.budgetInfo.codeTokens &&
-            packet.budgetInfo.totalTokens < packet.budgetInfo.budgetTokens,
-        `Expected packet to stay within budget without greedily filling the ceiling (${packet.budgetInfo.totalTokens}/${packet.budgetInfo.budgetTokens})`
+        telemetryBudget.totalTokens > 0 &&
+            telemetryBudget.totalTokens ===
+                telemetryBudget.stateTokens + telemetryBudget.codeTokens &&
+            telemetryBudget.totalTokens < telemetryBudget.budgetTokens,
+        `Expected packet to stay within budget without greedily filling the ceiling (${telemetryBudget.totalTokens}/${telemetryBudget.budgetTokens})`
     );
     console.log(
-        `[PASS] 7. Token Efficiency: Packet used ${packet.budgetInfo.totalTokens}/${packet.budgetInfo.budgetTokens} tokens (budget treated as ceiling, not target).`
+        `[PASS] 7. Token Efficiency: Packet used ${telemetryBudget.totalTokens}/${telemetryBudget.budgetTokens} tokens (budget treated as ceiling, not target).`
     );
 
     // 8. Determinism
@@ -288,24 +310,36 @@ function runV2Phase4Tests() {
         '[PASS] 8. Determinism: Independent runs produced byte-identical ImplementationPackets.'
     );
 
-    // 9. End-to-End CLI Contract
-    const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-    const cliHuman = execSync(`${npx} tsx "${CLI_PATH}" explain "${task}"`, {
+    // 9. End-to-End CLI Contract (Canonical Authority Namespaces)
+    const cliHuman = execFileSync(process.execPath, [CLI_PATH, 'explain', task], {
         cwd: REPO_ROOT,
         encoding: 'utf-8',
     });
-    assert(cliHuman.includes('## ARCHITECTURAL INVARIANTS'), 'Missing ## ARCHITECTURAL INVARIANTS');
     assert(cliHuman.includes('## IMPLEMENTATION PACKET'), 'Missing ## IMPLEMENTATION PACKET');
-    assert(cliHuman.includes('### PRIMARY TARGETS'), 'Missing ### PRIMARY TARGETS');
-    assert(cliHuman.includes('### DEPENDENCIES'), 'Missing ### DEPENDENCIES');
-    assert(cliHuman.includes('### CALLERS / ENTRY POINTS'), 'Missing ### CALLERS / ENTRY POINTS');
-    assert(cliHuman.includes('### TESTS'), 'Missing ### TESTS');
+    assert(cliHuman.includes('### AUTHORITATIVE TASK'), 'Missing ### AUTHORITATIVE TASK');
+    assert(cliHuman.includes('### PERSISTENT PROJECT STATE'), 'Missing ### PERSISTENT PROJECT STATE');
+    assert(
+        cliHuman.includes('### FRAMER ANALYSIS: PRIMARY MODIFICATION SURFACE'),
+        'Missing ### FRAMER ANALYSIS: PRIMARY MODIFICATION SURFACE'
+    );
+    assert(
+        cliHuman.includes('### REPOSITORY FACTS: DEPENDENCY CONTRACTS'),
+        'Missing ### REPOSITORY FACTS: DEPENDENCY CONTRACTS'
+    );
+    assert(
+        cliHuman.includes('### REPOSITORY FACTS: CALLERS & ENTRY TOPOLOGY'),
+        'Missing ### REPOSITORY FACTS: CALLERS & ENTRY TOPOLOGY'
+    );
+    assert(
+        cliHuman.includes('### REPOSITORY FACTS: STRUCTURAL VERIFICATION'),
+        'Missing ### REPOSITORY FACTS: STRUCTURAL VERIFICATION'
+    );
     assert(
         !/^## RELEVANT CODE$/m.test(cliHuman),
         'CLI output must not print duplicate ## RELEVANT CODE section outside ImplementationPacket'
     );
 
-    const cliJson = execSync(`${npx} tsx "${CLI_PATH}" explain "${task}" --json`, {
+    const cliJson = execFileSync(process.execPath, [CLI_PATH, 'explain', task, '--json'], {
         cwd: REPO_ROOT,
         encoding: 'utf-8',
     });
@@ -313,13 +347,13 @@ function runV2Phase4Tests() {
     assert(
         parsed.implementationPacket &&
             parsed.contextPackage === undefined &&
-            parsed.implementationPacket.targetSurface.primaryTargets.length === 1 &&
-            parsed.implementationPacket.targetSurface.primaryTargets[0].filePath ===
-                'src/core/context/engine.ts',
+            parsed.implementationPacket.framerAnalysis.primaryModificationSurface.items.length === 1 &&
+            parsed.implementationPacket.framerAnalysis.primaryModificationSurface.items[0]
+                .filePath === 'src/core/context/engine.ts',
         'CLI --json output must expose canonical implementationPacket without duplicate contextPackage'
     );
     console.log(
-        '[PASS] 9. CLI Contract: `framer explain` renders packet snippets once and `--json` exposes single canonical implementationPacket.'
+        '[PASS] 9. CLI Contract: `framer explain` renders the 5 canonical authority namespaces and `--json` exposes single canonical implementationPacket.'
     );
 
     // 10. Source Immutability

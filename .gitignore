@@ -1,4 +1,47 @@
-node_modules/ 
+# Dependencies and build output
+node_modules/
 dist/
+coverage/
+*.tsbuildinfo
+
+# Framer local workspace state
+.framer/
+
+# Generated test workspaces
+/tests/phase4-test-repo/
+/tests/phase5-test-repo/
+
+# SQLite databases and journals
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Repository exports
+repomix-output.*
+/repomix/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# Logs and temporary files
+*.log
+*.tmp
 # Framer Cache
 .framer/index.db
+
+# Local engineering harness state and transient briefs
+**/.harness/status.md
+**/.harness/build.lock
+**/.harness/config.env
+**/.harness/runs/
