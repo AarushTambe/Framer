@@ -5,14 +5,18 @@ import path from 'path';
 export interface FramerConfig {
     tokenBudget: number;
     ignore: string[];
+    tokenProfiles?: Record<string, {bytesPerToken: number; promptOverheadTokens: number; toolOverheadTokens: number}>;
 }
 
-export function getConfig(repoRoot: string): FramerConfig {
+export function getConfig(repoRoot: string, readFile = (relative: string) => {
+    const file = path.join(repoRoot, relative);
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf-8') : undefined;
+}): FramerConfig {
     const defaultConfig: FramerConfig = { tokenBudget: 12000, ignore: [] };
     try {
-        const configPath = path.join(repoRoot, '.framer', 'config.json');
-        if (fs.existsSync(configPath)) {
-            const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        const content = readFile('.framer/config.json');
+        if (content !== undefined) {
+            const parsed = JSON.parse(content);
             return { ...defaultConfig, ...parsed };
         }
     } catch (e) {

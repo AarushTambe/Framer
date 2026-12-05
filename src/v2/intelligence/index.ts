@@ -43,7 +43,7 @@ export class RepositoryIntelligenceService {
         return crypto.createHash('sha256').update(buf).digest('hex');
     }
 
-    public refreshRepository(): void {
+    public discoverRepositoryFiles(): string[] {
         const ig = getIgnorer(this.repoRoot);
         const files: string[] = [];
 
@@ -86,7 +86,11 @@ export class RepositoryIntelligenceService {
 
         traverse(this.repoRoot, true);
         files.sort((a, b) => a.localeCompare(b));
-        this.discoveredFiles = files;
+        return files;
+    }
+
+    public refreshRepository(): void {
+        this.discoveredFiles = this.discoverRepositoryFiles();
 
         this.semanticProvider.syncRepositoryFiles(this.discoveredFiles);
         this.syntaxProvider.syncRepositoryFiles(this.discoveredFiles);
@@ -162,6 +166,7 @@ export class RepositoryIntelligenceService {
         this.ensureInitialized();
         return [...this.discoveredFiles];
     }
+
 
     public getSymbolsInFile(filePath: string): SymbolRecord[] {
         this.ensureInitialized();

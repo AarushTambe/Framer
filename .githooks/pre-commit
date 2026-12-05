@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+node scripts/check-staged.cjs
+# Require a consistent working tree for the existing verification runner.
+if ! git diff --quiet --; then
+  echo 'Stage or set aside unstaged tracked changes before committing.' >&2
+  exit 1
+fi
+if [ -n "$(git ls-files --others --exclude-standard -- src scripts tests package.json tsconfig.json)" ]; then
+  echo 'Review and stage untracked implementation files before committing.' >&2
+  exit 1
+fi
+node scripts/verify.cjs --json
